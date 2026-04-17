@@ -1,0 +1,18 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+
+# Runtime artifacts
+data/
+
+# Local tools and virtual environments
+tools/theHarvester/
+tools/**/.venv/
+
+# OS/editor noise
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,708 @@
+import os
+import re
+import uuid
+import json
+from io import BytesIO
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Event, Lock, Thread
+from zipfile import ZIP_DEFLATED, ZipFile
+from xml.sax.saxutils import escape as xml_escape
+
+from flask import Flask, jsonify, render_template, request, send_file
+
+import ai_engine
+import analyzer
+import compliance
+import defense
+import parser
+import recon
+import scanner
+import simulator
+
+app = Flask(__name__)
+
+DATA_ROOT = Path("data")
+RUNS_ROOT = DATA_ROOT / "runs"
+
+runtime_state = {
+    "last_scan": None,
+    "last_parsed": None,
+    "last_analysis": None,
+    "last_compliance": None,
+    "last_ai": None,
+    "last_simulation": None,
+    "last_defense": None,
+    "last_run_id": None,
+    "last_run_dir": None,
+    "scan_status": "idle",
+}
+
+scan_cancel_event = Event()
+scan_control_lock = Lock()
+assessment_jobs: dict[str, dict] = {}
+assessment_lock = Lock()
+
+
+def make_run_id(target: str) -> str:
+    """Create a stable per-scan folder name from time + target host."""
+    host = target.replace("http://", "").replace("https://", "")
+    host = host.split("/")[0] or "target"
+    host = re.sub(r"[^a-zA-Z0-9._-]+", "_", host)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}_{host}"
+
+
+def write_stage_artifact(run_id: str, stage_name: str, data: dict) -> Path:
+    """Store one stage result inside the per-run folder and return the path."""
+    run_dir = RUNS_ROOT / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    artifact_path = run_dir / f"{stage_name}.json"
+    artifact_path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    return artifact_path
+
+
+def _json_block(value: object) -> list[str]:
+    return json.dumps(value, indent=2, default=str).splitlines() or [""]
+
+
+def _xml_text_safe(value: object) -> str:
+    text = str(value or "")
+    filtered_chars: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code in (0x09, 0x0A, 0x0D) or (0x20 <= code <= 0xD7FF) or (0xE000 <= code <= 0xFFFD) or (0x10000 <= code <= 0x10FFFF):
+            filtered_chars.append(ch)
+        else:
+            filtered_chars.append(" ")
+
+    return xml_escape("".join(filtered_chars))
+
+
+def _docx_paragraph(text: str, *, bold: bool = False, size: int | None = None) -> str:
+    size_xml = f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>' if size else ""
+    bold_xml = "<w:b/>" if bold else ""
+    return (
+        "<w:p><w:r><w:rPr>"
+        f"{bold_xml}"
+        f"{size_xml}"
+        "<w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Calibri\" w:cs=\"Calibri\"/>"
+        "</w:rPr><w:t xml:space=\"preserve\">"
+        f"{_xml_text_safe(text)}"
+        "</w:t></w:r></w:p>"
+    )
+
+
+def _docx_heading(text: str, level: int = 1) -> str:
+    if level <= 1:
+        size = 28
+    elif level == 2:
+        size = 22
+    else:
+        size = 18
+    return _docx_paragraph(text, bold=True, size=size)
+
+
+def _docx_code_line(text: str) -> str:
+    return (
+        "<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:eastAsia=\"Consolas\" w:cs=\"Consolas\"/>"
+        "<w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">"
+        f"{_xml_text_safe(text)}"
+        "</w:t></w:r></w:p>"
+    )
+
+
+def _preview_text(text: object, limit: int = 220) -> str:
+    value = str(text or "").replace("\n", " | ")
+    value = " ".join(value.split())
+    if not value:
+        return "not available"
+    if len(value) <= limit:
+        return value
+    return value[: limit - 3] + "..."
+
+
+def _tool_recon_line(label: str, tool_data: dict | None) -> str:
+    if not isinstance(tool_data, dict):
+        return f"{label}: no result"
+
+    if not tool_data.get("available", False):
+        return f"{label}: unavailable ({_preview_text(tool_data.get('stderr'))})"
+
+    if tool_data.get("success", False):
+        output = tool_data.get("stdout") or tool_data.get("stderr")
+        return f"{label}: {_preview_text(output)}"
+
+    return f"{label}: failed ({_preview_text(tool_data.get('stderr'))})"
+
+
+def _docx_recon_summary(report: dict) -> list[str]:
+    recon_data = report.get("recon", {}) if isinstance(report.get("recon"), dict) else {}
+    tools = recon_data.get("tools", {}) if isinstance(recon_data.get("tools"), dict) else {}
+    tls = recon_data.get("tls", {}) if isinstance(recon_data.get("tls"), dict) else {}
+
+    dig_data = tools.get("dig", {}) if isinstance(tools.get("dig"), dict) else {}
+    dig_stdout = str(dig_data.get("stdout") or "").strip()
+    if dig_data.get("available") and dig_data.get("success"):
+        domain_owned = _preview_text(dig_stdout) if dig_stdout else "No A/AAAA answer returned by dig for this host."
+    else:
+        domain_owned = f"Unable to resolve ownership from dig ({_preview_text(dig_data.get('stderr'))})"
+
+    tls_success = bool(tls.get("success"))
+    if tls_success:
+        tls_line = (
+            f"TLS: enabled | version={tls.get('tls_version') or 'unknown'} | "
+            f"cipher={tls.get('cipher') or 'unknown'} | "
+            f"subject={_preview_text(tls.get('certificate_subject'))} | "
+            f"issuer={_preview_text(tls.get('certificate_issuer'))}"
+        )
+    else:
+        tls_line = f"TLS: not available on scanned endpoint ({_preview_text(tls.get('error'))})"
+
+    lines = [
+        f"Host: {recon_data.get('host', 'unknown')}",
+        f"Normalized URL: {recon_data.get('normalized_url', report.get('target', 'unknown'))}",
+        _tool_recon_line("nslookup", tools.get("nslookup")),
+        f"dig (domain ownership signals): {domain_owned}",
+        _tool_recon_line("whatweb (technology signatures)", tools.get("whatweb")),
+        _tool_recon_line("wafw00f (WAF signatures)", tools.get("wafw00f")),
+        _tool_recon_line("theHarvester (passive intel)", tools.get("theHarvester")),
+        tls_line,
+    ]
+    return lines
+
+
+def _build_assessment_docx(report: dict) -> bytes:
+    summary = report.get("summary", {}) or {}
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    findings_summary = _docx_findings_summary(report)
+    recon_summary = _docx_recon_summary(report)
+
+    body_parts = [
+        _docx_heading("Fortexa Findings Report", 1),
+        _docx_paragraph(
+            "This report summarizes what is wrong, why it matters, how to fix it, and how to verify each fix."
+        ),
+        _docx_heading("Overview", 2),
+        _docx_paragraph(f"Target: {report.get('target', 'unknown')}"),
+        _docx_paragraph(f"Run ID: {report.get('run_id', 'unknown')}"),
+        _docx_paragraph(f"Run Directory: {report.get('run_dir', 'unknown')}"),
+        _docx_paragraph(f"Generated At: {generated_at}"),
+        _docx_paragraph(f"Open Ports: {summary.get('open_ports', 0)}"),
+        _docx_paragraph(f"Vulnerabilities: {summary.get('vulnerabilities', 0)}"),
+        _docx_paragraph(f"Active Risks: {summary.get('active_risks', 0)}"),
+        _docx_paragraph(f"Mitigations Applied: {summary.get('mitigations_applied', 0)}"),
+        _docx_paragraph(f"Simulation Scenarios: {summary.get('simulation_scenarios', 0)}"),
+        _docx_heading("Recon Summary", 2),
+        _docx_heading("What Is Wrong And How To Fix It", 2),
+    ]
+
+    for line in recon_summary:
+        body_parts.insert(len(body_parts) - 1, _docx_paragraph(line))
+
+    if findings_summary:
+        for index in range(0, len(findings_summary), 4):
+            body_parts.append(_docx_paragraph(f"Finding {index // 4 + 1}: {findings_summary[index]}", bold=True))
+            body_parts.append(_docx_paragraph(findings_summary[index + 1]))
+            body_parts.append(_docx_paragraph(findings_summary[index + 2]))
+            body_parts.append(_docx_paragraph(findings_summary[index + 3]))
+    else:
+        body_parts.append(_docx_paragraph("No actionable findings were available in the report data."))
+
+    body_parts.append(_docx_heading("Recommended Next Actions", 2))
+    body_parts.append(_docx_paragraph("1. Apply the fixes listed above and retest the target."))
+    body_parts.append(_docx_paragraph("2. Verify each remediation with the validation step in its finding block."))
+    body_parts.append(_docx_paragraph("3. Re-run the assessment to confirm risk reduction and closure of previously reported issues."))
+
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        + "".join(body_parts)
+        + '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>'
+        + "</w:body></w:document>"
+    )
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        "</Types>"
+    )
+
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", rels_xml)
+        archive.writestr("word/document.xml", document_xml)
+
+    return buffer.getvalue()
+
+
+def _load_assessment_report(run_id: str) -> dict | None:
+    report_path = RUNS_ROOT / run_id / "assessment.json"
+    if not report_path.exists():
+        return None
+
+    return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+def _save_assessment_docx(run_id: str, report: dict) -> Path:
+    run_dir = RUNS_ROOT / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    docx_path = run_dir / "assessment.docx"
+    docx_path.write_bytes(_build_assessment_docx(report))
+    return docx_path
+
+
+def _index_findings(report: dict) -> dict[str, dict]:
+    analysis_findings = report.get("analysis", {}).get("analysis", {}).get("vulnerabilities", [])
+    compliance_findings = report.get("compliance", {}).get("compliance", {}).get("findings", [])
+    ai_findings = report.get("ai_output", {}).get("ai_output", {}).get("findings", [])
+
+    indexed: dict[str, dict] = {}
+    for source_name, findings in (
+        ("analysis", analysis_findings),
+        ("compliance", compliance_findings),
+        ("ai_output", ai_findings),
+    ):
+        for finding in findings:
+            if not isinstance(finding, dict):
+                continue
+            template_id = str(finding.get("template_id", "unknown"))
+            indexed.setdefault(template_id, {})[source_name] = finding
+
+    return indexed
+
+
+def _verification_hint(title: str, description: str) -> str:
+    lowered_title = title.lower()
+    lowered_description = description.lower()
+
+    if "development server" in lowered_title or "development server" in lowered_description:
+        return "Confirm the app is served by a production WSGI server, debug mode is disabled, and only intended ports remain exposed."
+
+    if "security header" in lowered_title or "header" in lowered_title:
+        return "Re-run curl or browser devtools and confirm the missing header now appears in the response."
+
+    return "Re-scan the target and confirm the finding no longer appears in the report."
+
+
+def _docx_findings_summary(report: dict) -> list[str]:
+    indexed = _index_findings(report)
+    ai_findings = report.get("ai_output", {}).get("ai_output", {}).get("findings", [])
+
+    lines: list[str] = []
+    for finding in ai_findings:
+        if not isinstance(finding, dict):
+            continue
+
+        template_id = str(finding.get("template_id", "unknown"))
+        analysis_finding = indexed.get(template_id, {}).get("analysis", {})
+        compliance_finding = indexed.get(template_id, {}).get("compliance", {})
+
+        title = str(finding.get("name", "Unknown finding"))
+        risk_level = str(finding.get("legal_risk", finding.get("severity", "LOW"))).upper()
+        wrong_text = str(
+            analysis_finding.get("description")
+            or compliance_finding.get("legal_explanation")
+            or "The assessment shows this control is missing or weak and should be hardened."
+        )
+        fix_text = str(finding.get("fix_recommendation", "Apply baseline hardening and retest."))
+        verification = _verification_hint(title, wrong_text)
+
+        lines.extend(
+            [
+                f"{title} ({risk_level})",
+                f"What is wrong: {wrong_text}",
+                f"How to fix: {fix_text}",
+                f"How to verify: {verification}",
+            ]
+        )
+
+    return lines
+
+
+@app.get("/")
+def dashboard():
+    return render_template("dashboard.html")
+
+
+@app.get("/assessment")
+def assessment_page():
+    return render_template("assessment.html")
+
+
+@app.get("/favicon.ico")
+def favicon():
+    # Avoid noisy 404 entries while a real favicon is not added.
+    return "", 204
+
+
+@app.post("/scan")
+def scan():
+    payload = request.get_json(silent=True) or {}
+    target = (payload.get("target") or "").strip()
+
+    if not target:
+        return jsonify({"error": "Target is required."}), 400
+
+    with scan_control_lock:
+        if runtime_state.get("scan_status") == "running":
+            return jsonify({"error": "A scan is already running. Stop it first or wait."}), 409
+        runtime_state["scan_status"] = "running"
+        scan_cancel_event.clear()
+
+    try:
+        run_id = make_run_id(target)
+        runtime_state["last_run_id"] = run_id
+        runtime_state["last_run_dir"] = str(RUNS_ROOT / run_id)
+
+        scan_result = scanner.build_scan_result(target, should_stop=scan_cancel_event.is_set)
+        parsed_result = parser.build_structured_scan(scan_result)
+
+        write_stage_artifact(run_id, "scan", scan_result)
+        write_stage_artifact(run_id, "parsed", parsed_result)
+
+        runtime_state["last_scan"] = scan_result
+        runtime_state["last_parsed"] = parsed_result
+        runtime_state["last_analysis"] = None
+        runtime_state["last_compliance"] = None
+        runtime_state["last_ai"] = None
+        runtime_state["last_simulation"] = None
+        runtime_state["last_defense"] = None
+
+        return (
+            jsonify(
+                {
+                    "stage": "scan",
+                    "run_id": run_id,
+                    "run_dir": str(RUNS_ROOT / run_id),
+                    "scan": scan_result,
+                    "parsed": parsed_result,
+                    "summary": {
+                        "open_ports": len(parsed_result.get("network", {}).get("open_ports", [])),
+                        "vulnerabilities": len(parsed_result.get("vulnerabilities", [])),
+                    },
+                }
+            ),
+            200,
+        )
+    except scanner.ScanCancelled:
+        return (
+            jsonify(
+                {
+                    "stage": "scan",
+                    "stopped": True,
+                    "message": "Scan stopped by user.",
+                }
+            ),
+            200,
+        )
+    except Exception as exc:  # noqa: BLE001 - return concise API errors
+        return jsonify({"error": str(exc)}), 500
+    finally:
+        with scan_control_lock:
+            runtime_state["scan_status"] = "idle"
+            scan_cancel_event.clear()
+
+
+@app.post("/scan/stop")
+def stop_scan():
+    with scan_control_lock:
+        if runtime_state.get("scan_status") != "running":
+            return jsonify({"stopped": False, "message": "No active scan to stop."}), 200
+
+        scan_cancel_event.set()
+
+    return jsonify({"stopped": True, "message": "Stop signal sent to running scan."}), 200
+
+
+def _update_assessment_job(job_id: str, **updates) -> None:
+    with assessment_lock:
+        job = assessment_jobs.get(job_id)
+        if not job:
+            return
+
+        job.update(updates)
+
+
+def _append_assessment_log(job_id: str, message: str) -> None:
+    with assessment_lock:
+        job = assessment_jobs.get(job_id)
+        if not job:
+            return
+
+        logs = job.setdefault("logs", [])
+        logs.append(
+            {
+                "time": datetime.now(timezone.utc).isoformat(),
+                "message": message,
+            }
+        )
+
+
+def _run_assessment_job(job_id: str, target: str) -> None:
+    with scan_control_lock:
+        runtime_state["scan_status"] = "running"
+        scan_cancel_event.clear()
+
+    run_id = make_run_id(target)
+    run_dir = str(RUNS_ROOT / run_id)
+    _update_assessment_job(job_id, run_id=run_id, run_dir=run_dir)
+
+    try:
+        _update_assessment_job(job_id, status="running", current_step="Starting assessment")
+        _append_assessment_log(job_id, "Assessment job started")
+
+        def recon_progress(message: str) -> None:
+            _update_assessment_job(job_id, current_step=message)
+            _append_assessment_log(job_id, message)
+
+        recon_result = recon.run_recon_suite(
+            target,
+            progress_cb=recon_progress,
+        )
+        write_stage_artifact(run_id, "recon", recon_result)
+
+        _update_assessment_job(job_id, current_step="Running Nmap and Nuclei scan")
+        _append_assessment_log(job_id, "Running network and vulnerability scan")
+        scan_result = scanner.build_scan_result(target)
+        parsed_result = parser.build_structured_scan(scan_result)
+        write_stage_artifact(run_id, "scan", scan_result)
+        write_stage_artifact(run_id, "parsed", parsed_result)
+
+        _update_assessment_job(job_id, current_step="Running risk and compliance analysis")
+        _append_assessment_log(job_id, "Analyzing findings with MITRE-like and compliance mapping")
+        analysis_result = analyzer.build_analysis(parsed_result)
+        compliance_result = compliance.build_compliance_result(analysis_result)
+        write_stage_artifact(run_id, "analyzed", analysis_result)
+        write_stage_artifact(run_id, "compliance", compliance_result)
+
+        _update_assessment_job(job_id, current_step="Generating AI explanations and fixes")
+        _append_assessment_log(job_id, "Generating AI recommendations")
+        ai_engine.load_env_file()
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip() or None
+        ai_result = ai_engine.build_ai_output(compliance_result, gemini_key, ai_engine.DEFAULT_MODEL)
+        write_stage_artifact(run_id, "ai", ai_result)
+
+        _update_assessment_job(job_id, current_step="Simulating traffic impact")
+        _append_assessment_log(job_id, "Running safe traffic simulation")
+        simulation_result = simulator.build_simulation(ai_result)
+        write_stage_artifact(run_id, "simulation", simulation_result)
+
+        _update_assessment_job(job_id, current_step="Applying logical mitigation plan")
+        _append_assessment_log(job_id, "Running logical mitigation stage")
+        defense_result = defense.build_defense(simulation_result)
+        write_stage_artifact(run_id, "defense", defense_result)
+
+        risk_counts = analysis_result.get("analysis", {}).get("summary", {}).get("risk_counts", {})
+        active_risks = (
+            int(risk_counts.get("HIGH", 0)) * 3
+            + int(risk_counts.get("MEDIUM", 0)) * 2
+            + int(risk_counts.get("LOW", 0))
+        )
+
+        report = {
+            "target": target,
+            "run_id": run_id,
+            "run_dir": run_dir,
+            "recon": recon_result,
+            "scan": scan_result,
+            "parsed": parsed_result,
+            "analysis": analysis_result,
+            "compliance": compliance_result,
+            "ai_output": ai_result,
+            "simulation": simulation_result,
+            "defense": defense_result,
+            "summary": {
+                "open_ports": len(parsed_result.get("network", {}).get("open_ports", [])),
+                "vulnerabilities": len(parsed_result.get("vulnerabilities", [])),
+                "active_risks": active_risks,
+                "simulation_scenarios": simulation_result.get("simulation", {}).get("summary", {}).get("total_scenarios", 0),
+                "mitigations_applied": defense_result.get("defense", {}).get("summary", {}).get("total_items", 0),
+                "risk_counts": risk_counts,
+            },
+        }
+
+        write_stage_artifact(run_id, "assessment", report)
+
+        runtime_state["last_run_id"] = run_id
+        runtime_state["last_run_dir"] = run_dir
+        runtime_state["last_scan"] = scan_result
+        runtime_state["last_parsed"] = parsed_result
+        runtime_state["last_analysis"] = analysis_result
+        runtime_state["last_compliance"] = compliance_result
+        runtime_state["last_ai"] = ai_result
+        runtime_state["last_simulation"] = simulation_result
+        runtime_state["last_defense"] = defense_result
+
+        _append_assessment_log(job_id, "Assessment completed")
+        _update_assessment_job(job_id, status="completed", current_step="Completed", report=report)
+    except Exception as exc:  # noqa: BLE001
+        _append_assessment_log(job_id, f"Assessment failed: {exc}")
+        _update_assessment_job(job_id, status="failed", current_step="Failed", error=str(exc))
+    finally:
+        with scan_control_lock:
+            runtime_state["scan_status"] = "idle"
+            scan_cancel_event.clear()
+
+
+@app.post("/assessment/start")
+def assessment_start():
+    payload = request.get_json(silent=True) or {}
+    target = (payload.get("target") or "").strip()
+
+    if not target:
+        return jsonify({"error": "Target is required."}), 400
+
+    with scan_control_lock:
+        if runtime_state.get("scan_status") == "running":
+            return jsonify({"error": "A scan or assessment is already running."}), 409
+
+    job_id = uuid.uuid4().hex
+    with assessment_lock:
+        assessment_jobs[job_id] = {
+            "job_id": job_id,
+            "target": target,
+            "status": "queued",
+            "current_step": "Queued",
+            "logs": [],
+            "report": None,
+            "error": None,
+            "run_id": None,
+            "run_dir": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    Thread(target=_run_assessment_job, args=(job_id, target), daemon=True).start()
+    return jsonify({"job_id": job_id, "status": "queued"}), 202
+
+
+@app.get("/assessment/status/<job_id>")
+def assessment_status(job_id: str):
+    with assessment_lock:
+        job = assessment_jobs.get(job_id)
+        if not job:
+            return jsonify({"error": "Assessment job not found."}), 404
+
+        return jsonify(job), 200
+
+
+@app.get("/assessment/report/<run_id>/docx")
+def assessment_report_docx(run_id: str):
+    report = _load_assessment_report(run_id)
+    if not report:
+        return jsonify({"error": "Assessment report not found."}), 404
+
+    docx_path = _save_assessment_docx(run_id, report)
+    return send_file(
+        docx_path,
+        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        as_attachment=True,
+        download_name=f"fortexa_assessment_{run_id}.docx",
+    )
+
+
+@app.post("/analyze")
+def analyze():
+    parsed_result = runtime_state.get("last_parsed")
+    if not parsed_result:
+        return jsonify({"error": "No parsed scan available. Run /scan first."}), 400
+
+    try:
+        analysis_result = analyzer.build_analysis(parsed_result)
+        compliance_result = compliance.build_compliance_result(analysis_result)
+
+        # Load API key from .env and environment variables for Stage 5 generation.
+        ai_engine.load_env_file()
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip() or None
+        ai_result = ai_engine.build_ai_output(compliance_result, gemini_key, ai_engine.DEFAULT_MODEL)
+
+        run_id = runtime_state.get("last_run_id") or make_run_id(parsed_result.get("target", {}).get("target_input", "target"))
+        runtime_state["last_run_id"] = run_id
+        runtime_state["last_run_dir"] = str(RUNS_ROOT / run_id)
+
+        write_stage_artifact(run_id, "analyzed", analysis_result)
+        write_stage_artifact(run_id, "compliance", compliance_result)
+        write_stage_artifact(run_id, "ai", ai_result)
+
+        runtime_state["last_analysis"] = analysis_result
+        runtime_state["last_compliance"] = compliance_result
+        runtime_state["last_ai"] = ai_result
+
+        risk_counts = analysis_result.get("analysis", {}).get("summary", {}).get("risk_counts", {})
+        active_risks = (
+            int(risk_counts.get("HIGH", 0)) * 3
+            + int(risk_counts.get("MEDIUM", 0)) * 2
+            + int(risk_counts.get("LOW", 0))
+        )
+
+        return (
+            jsonify(
+                {
+                    "stage": "analyze",
+                    "run_id": run_id,
+                    "run_dir": str(RUNS_ROOT / run_id),
+                    "active_risks": active_risks,
+                    "risk_count": active_risks,
+                    "analysis": analysis_result,
+                    "compliance": compliance_result,
+                    "ai_output": ai_result,
+                }
+            ),
+            200,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.post("/simulate")
+def simulate():
+    ai_result = runtime_state.get("last_ai")
+    if not ai_result:
+        return jsonify({"error": "No AI output available. Run /analyze first."}), 400
+
+    try:
+        simulation_result = simulator.build_simulation(ai_result)
+        run_id = runtime_state.get("last_run_id") or make_run_id(simulation_result.get("target", {}).get("target_input", "target"))
+        runtime_state["last_run_id"] = run_id
+        runtime_state["last_run_dir"] = str(RUNS_ROOT / run_id)
+
+        write_stage_artifact(run_id, "simulation", simulation_result)
+        runtime_state["last_simulation"] = simulation_result
+        return jsonify({"stage": "simulate", "run_id": run_id, "run_dir": str(RUNS_ROOT / run_id), "simulation": simulation_result}), 200
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.post("/defend")
+def defend():
+    simulation_result = runtime_state.get("last_simulation")
+    if not simulation_result:
+        return jsonify({"error": "No simulation output available. Run /simulate first."}), 400
+
+    try:
+        defense_result = defense.build_defense(simulation_result)
+        run_id = runtime_state.get("last_run_id") or make_run_id(defense_result.get("target", {}).get("target_input", "target"))
+        runtime_state["last_run_id"] = run_id
+        runtime_state["last_run_dir"] = str(RUNS_ROOT / run_id)
+
+        write_stage_artifact(run_id, "defense", defense_result)
+        runtime_state["last_defense"] = defense_result
+        return jsonify({"stage": "defend", "run_id": run_id, "run_dir": str(RUNS_ROOT / run_id), "defense": defense_result}), 200
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 500
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8000, debug=True)

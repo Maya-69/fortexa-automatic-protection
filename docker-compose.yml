@@ -1,0 +1,22 @@
+services:
+  simple-flask:
+    build:
+      context: ./test_targets/simple_flask
+    container_name: simple-flask-lab
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
+
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: juice-shop-lab
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+  dvwa:
+    image: vulnerables/web-dvwa:latest
+    container_name: dvwa-lab
+    ports:
+      - "8081:80"
+    restart: unless-stopped

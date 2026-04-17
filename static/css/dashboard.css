@@ -1,0 +1,223 @@
+:root {
+  --hero-top: #0b1327;
+  --hero-mid: #111f45;
+  --hero-bottom: #efe2d5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+.site-bg {
+  background: radial-gradient(circle at 18% 10%, #f2f2f2 0%, #e0e0e0 45%, #dbd3ea 100%);
+}
+
+.hero-wrap {
+  background: linear-gradient(180deg, var(--hero-top) 0%, var(--hero-mid) 38%, var(--hero-bottom) 100%);
+  min-height: 720px;
+}
+
+.hero-code-left,
+.hero-code-right {
+  position: absolute;
+  top: -20px;
+  width: 190px;
+  color: rgba(124, 255, 208, 0.45);
+  font-family: 'Space Mono', monospace;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.hero-code-left {
+  left: -6px;
+}
+
+.hero-code-right {
+  right: -6px;
+  color: rgba(92, 224, 255, 0.38);
+}
+
+.hero-code-left pre,
+.hero-code-right pre {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.badge-card {
+  border: 1px solid #222;
+  background: #161616;
+  color: #f3f3f3;
+  font-size: 11px;
+  padding: 8px 10px;
+  box-shadow: 0 8px 14px rgba(0, 0, 0, 0.2);
+}
+
+.module-card {
+  min-height: 260px;
+  border: 1px solid #2a2a2a;
+  background: #151515;
+  color: #f6f6f6;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition: transform 220ms ease, box-shadow 220ms ease, border-color 220ms ease;
+  cursor: pointer;
+}
+
+.module-card:hover {
+  transform: translateY(-4px);
+  border-color: #9f9f9f;
+  box-shadow: 0 14px 25px rgba(0, 0, 0, 0.3);
+}
+
+.module-card-title {
+  font-family: 'Space Mono', monospace;
+  font-size: 22px;
+  line-height: 1.25;
+}
+
+.module-card-text {
+  margin-top: 22px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.76);
+  line-height: 1.5;
+}
+
+.module-pill {
+  margin-top: 30px;
+  width: fit-content;
+  border: 1px solid #656565;
+  border-radius: 999px;
+  background: transparent;
+  color: #ffffff;
+  font-size: 11px;
+  padding: 6px 12px;
+}
+
+.env-lines {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(900px, 90%);
+  height: 440px;
+  background-image:
+    linear-gradient(0deg, transparent 49.8%, #d7d7d7 50%, transparent 50.2%),
+    linear-gradient(30deg, transparent 49.8%, #d7d7d7 50%, transparent 50.2%),
+    linear-gradient(60deg, transparent 49.8%, #d7d7d7 50%, transparent 50.2%),
+    linear-gradient(90deg, transparent 49.8%, #d7d7d7 50%, transparent 50.2%),
+    linear-gradient(120deg, transparent 49.8%, #d7d7d7 50%, transparent 50.2%),
+    linear-gradient(150deg, transparent 49.8%, #d7d7d7 50%, transparent 50.2());
+  opacity: 0.62;
+  pointer-events: none;
+}
+
+.step-card {
+  min-height: 230px;
+  border-top: 1px solid #9b9b9b;
+  border-left: 1px solid #c7c7c7;
+  padding: 16px 18px;
+}
+
+.step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 999px;
+  background: #f5f5f5;
+  font-family: 'Space Mono', monospace;
+  font-size: 16px;
+}
+
+.step-title {
+  margin-top: 38px;
+  font-family: 'Space Mono', monospace;
+  font-size: 36px;
+  line-height: 1;
+}
+
+.step-text {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #666;
+}
+
+.footer-title {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  margin-bottom: 8px;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.footer-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 7px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.risk-chart-wrap {
+  position: relative;
+  height: 220px;
+  min-height: 220px;
+  max-height: 220px;
+  width: 100%;
+  overflow: hidden;
+}
+
+.risk-chart-wrap canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  max-height: 220px !important;
+}
+
+@media (max-width: 900px) {
+  .hero-wrap {
+    min-height: 640px;
+  }
+
+  .step-title {
+    font-size: 30px;
+  }
+}
+
+@media (max-width: 768px) {
+  .hero-wrap {
+    min-height: 560px;
+  }
+
+  .risk-chart-wrap {
+    height: 190px;
+    min-height: 190px;
+    max-height: 190px;
+  }
+
+  .risk-chart-wrap canvas {
+    max-height: 190px !important;
+  }
+
+  .env-lines {
+    display: none;
+  }
+
+  .module-card {
+    min-height: 220px;
+  }
+
+  .step-card {
+    min-height: 180px;
+  }
+
+  .step-title {
+    margin-top: 26px;
+    font-size: 26px;
+  }
+}

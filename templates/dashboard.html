@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Security Analysis & Response Dashboard</title>
+  <link rel="icon" href="data:," />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Sora:wght@300;400;600;700&display=swap" rel="stylesheet" />
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            monoBrand: ['Space Mono', 'monospace'],
+            bodyBrand: ['Sora', 'sans-serif'],
+          },
+          colors: {
+            panel: '#141414',
+            edge: '#d8d8d8',
+            ink: '#101010',
+            muted: '#6a6a6a',
+            accent: '#8ef57e'
+          },
+          boxShadow: {
+            soft: '0 12px 30px rgba(0,0,0,0.12)',
+            card: '0 8px 18px rgba(8, 8, 8, 0.22)'
+          }
+        }
+      }
+    }
+  </script>
+
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}" />
+</head>
+<body class="font-bodyBrand text-ink site-bg">
+  <div class="min-h-screen w-full p-0">
+
+    <main class="w-full overflow-hidden bg-white">
+
+      <section class="hero-wrap px-4 pt-4 pb-16 md:px-5 md:pb-20">
+        <header class="mx-auto mb-12 flex h-10 w-full max-w-[1180px] items-center justify-between bg-white px-4 shadow-sm md:mb-16">
+          <div class="font-monoBrand text-[16px] tracking-[0.24em]">FORTEXA</div>
+          <nav class="hidden items-center gap-7 text-[12px] md:flex">
+            <a class="hover:opacity-70" href="#">Home</a>
+            <a class="hover:opacity-70" href="#">Work</a>
+            <a class="hover:opacity-70" href="#">Services</a>
+            <a class="hover:opacity-70" href="#">About</a>
+          </nav>
+          <button class="border border-black bg-black px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-white hover:text-black">Get Promo</button>
+        </header>
+
+        <div class="relative text-center text-white">
+          <div class="hero-code-left hidden xl:block">
+            <pre>
+const map = {
+ scan: /risk/,
+ ai: [analyze],
+ logs: [json]
+}
+            </pre>
+          </div>
+          <div class="hero-code-right hidden xl:block">
+            <pre>
+html, body {
+ color: #fff;
+}
+section {
+ border: 1px;
+}
+            </pre>
+          </div>
+
+          <h1 class="font-monoBrand text-4xl leading-[1.1] tracking-tight md:text-7xl">One Platform<br />Every Protection</h1>
+          <p class="mx-auto mt-6 max-w-[600px] text-xs md:text-sm">
+            From camera systems, alarms, fire protection, to cyber footprint protection.
+            Fortexa delivers a complete security ecosystem for residential, industrial,
+            offices, and governance setups.
+          </p>
+          <a href="/assessment" class="mt-7 inline-block border border-white/40 bg-white/20 px-6 py-2 text-xs text-white backdrop-blur-sm transition hover:bg-white hover:text-black">Open testing workflow</a>
+        </div>
+      </section>
+
+      <section class="px-6 pb-20 md:px-16">
+        <div class="grid gap-10 md:grid-cols-[1.1fr_1fr] md:items-end">
+          <div>
+            <h2 class="font-monoBrand text-4xl leading-tight md:text-5xl">All-in-One Security System<br />for Total Protection</h2>
+            <p class="mt-4 max-w-[540px] text-sm text-muted">
+              Unified dashboard for local lab operations. Run scanner modules, track outcomes,
+              and monitor active risk posture in one operational surface.
+            </p>
+
+            <div class="mt-10 grid grid-cols-3 gap-4 md:gap-8">
+              <div>
+                <div id="statScans" class="font-monoBrand text-4xl md:text-5xl">0</div>
+                <div class="mt-1 text-xs">Total Scans Run</div>
+              </div>
+              <div>
+                <div id="statVulns" class="font-monoBrand text-4xl md:text-5xl">0</div>
+                <div class="mt-1 text-xs">Vulnerabilities Found</div>
+              </div>
+              <div>
+                <div id="statRisks" class="font-monoBrand text-4xl md:text-5xl">0</div>
+                <div class="mt-1 text-xs">Active Risks</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="relative mx-auto w-full max-w-[420px]">
+            <div class="absolute inset-0 rounded-full border border-[#cfcfcf]"></div>
+            <div class="absolute left-[8%] top-[12%] badge-card">System Design</div>
+            <div class="absolute right-[4%] top-[22%] badge-card">Integration</div>
+            <div class="absolute right-[12%] bottom-[15%] badge-card">Response</div>
+            <div class="relative mx-auto mt-10 h-[250px] w-[250px] rounded-[30px] border border-[#d7d7d7] bg-[#efefef] p-6 shadow-card">
+              <div class="h-full rounded-[18px] border border-[#c7c7c7] bg-white p-4">
+                <div class="mb-4 text-xs text-[#606060]">Security Core</div>
+                <div class="h-24 rounded-lg border border-[#d0d0d0] bg-[#f7f7f7]"></div>
+                <div class="mt-5 h-3 rounded bg-[#e5e5e5]"></div>
+                <div class="mt-2 h-3 w-4/5 rounded bg-[#ececec]"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="px-6 pb-24 md:px-16">
+        <h3 class="font-monoBrand text-4xl leading-tight md:text-5xl">Most Complete<br />Security Ecosystem</h3>
+
+        <div class="mt-10 grid gap-5 md:grid-cols-3">
+          <article data-action="scan" class="module-card">
+            <div class="module-card-title">Network Scan (Nmap)</div>
+            <p class="module-card-text">Detects open ports, exposed services, and baseline network surface.</p>
+            <button class="module-pill">Run module</button>
+          </article>
+          <article data-action="nuclei" class="module-card">
+            <div class="module-card-title">Vulnerability Scan (Nuclei)</div>
+            <p class="module-card-text">Checks known weakness templates and maps initial vulnerability signals.</p>
+            <button class="module-pill">Run module</button>
+          </article>
+          <article data-action="analyze" class="module-card">
+            <div class="module-card-title">Risk Analysis (MITRE + DPDPA)</div>
+            <p class="module-card-text">Correlates findings to tactics and policy impact for compliance context.</p>
+            <button class="module-pill">Run module</button>
+          </article>
+        </div>
+      </section>
+
+      <section class="relative px-6 pb-24 md:px-16">
+        <div class="env-lines" aria-hidden="true"></div>
+        <div class="relative mx-auto max-w-[720px] border border-[#171717] bg-[#111] p-8 text-white shadow-card text-center">
+          <p class="font-monoBrand text-4xl leading-tight md:text-5xl">Dedicated Testing Page</p>
+          <p class="mx-auto mt-6 max-w-[560px] text-sm text-white/75">
+            Target input, scan, analyze, simulate, mitigation graphs, and step-by-step loading messages
+            are now moved to the testing workflow page for cleaner operations.
+          </p>
+          <a href="/assessment" class="mt-8 inline-flex items-center gap-2 border border-accent bg-accent px-6 py-3 text-sm font-semibold text-black transition hover:bg-transparent hover:text-accent">
+            Open Testing Page
+            <span class="text-lg leading-none">></span>
+          </a>
+        </div>
+      </section>
+
+      <section class="px-6 pb-24 md:px-16">
+        <h3 class="font-monoBrand text-4xl leading-tight md:text-5xl">Simple Setup.<br />Powerful Protection.</h3>
+        <div class="mt-10 grid gap-5 md:grid-cols-4">
+          <div class="step-card">
+            <span class="step-num">01</span>
+            <h4 class="step-title">Scan</h4>
+            <p class="step-text">Run target discovery and vulnerability checks.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">02</span>
+            <h4 class="step-title">Analyze</h4>
+            <p class="step-text">Map findings to risk and legal/compliance impact.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">03</span>
+            <h4 class="step-title">Simulate</h4>
+            <p class="step-text">Safely emulate attack scenarios in lab mode.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">04</span>
+            <h4 class="step-title">Mitigate</h4>
+            <p class="step-text">Apply defense strategies and validate outcomes.</p>
+          </div>
+        </div>
+      </section>
+
+      <footer class="bg-[#121212] px-6 py-12 text-[#e8e8e8] md:px-16">
+        <div class="grid gap-8 md:grid-cols-[1.3fr_1fr_1fr_1fr]">
+          <div>
+            <p class="max-w-[220px] text-sm text-white/80">An intelligent task manager that prioritizes, organizes, and automates security workflow.</p>
+            <div class="mt-10 font-monoBrand text-5xl tracking-[0.18em]">FORTEXA</div>
+          </div>
+          <div>
+            <div class="footer-title">Company</div>
+            <ul class="footer-list">
+              <li>About Fortexa</li>
+              <li>Our Team</li>
+              <li>Careers</li>
+              <li>News & Updates</li>
+            </ul>
+          </div>
+          <div>
+            <div class="footer-title">System</div>
+            <ul class="footer-list">
+              <li>Status: <span id="systemStatus" class="text-accent">Ready</span></li>
+              <li>Last Scan: <span id="lastScanAt">-</span></li>
+              <li>Scanner: Nmap + Nuclei</li>
+              <li>Workflow: Local Controlled Mode</li>
+            </ul>
+          </div>
+          <div>
+            <div class="footer-title">Resources</div>
+            <ul class="footer-list">
+              <li>Scan Docs</li>
+              <li>Case Study</li>
+              <li>FAQ</li>
+            </ul>
+          </div>
+        </div>
+        <div class="mt-10 border-t border-white/20 pt-4 text-xs text-white/60">c 2026 Fortexa Security System. All rights reserved.</div>
+      </footer>
+    </main>
+  </div>
+
+</body>
+</html>

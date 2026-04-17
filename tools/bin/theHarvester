@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+"/run/media/Maya/Media/Main/Dev/CNS/tools/theHarvester/.venv/bin/theHarvester" "$@"
