@@ -128,18 +128,71 @@ def _preview_text(text: object, limit: int = 220) -> str:
     return value[: limit - 3] + "..."
 
 
+def _clean_tool_output(text: object) -> str:
+    """Keep only printable signal from noisy CLI banners/output."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+
+    # Drop non-printable bytes that often appear from mixed protocol/banner output.
+    cleaned = re.sub(r"[^\x09\x0A\x0D\x20-\x7E]", " ", raw)
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+
+    compact: list[str] = []
+    for line in lines:
+        # Skip pure decoration/border lines.
+        if re.fullmatch(r"[\W_]{4,}", line):
+            continue
+        compact.append(line)
+
+    return " | ".join(compact)
+
+
+def _summarize_tool_output(label: str, text: object) -> str:
+    cleaned = _clean_tool_output(text)
+    if not cleaned:
+        return "not available"
+
+    lowered = cleaned.lower()
+
+    if "wafw00f" in label.lower():
+        if "no waf" in lowered or "not behind a waf" in lowered:
+            return "No WAF detected by wafw00f"
+        waf_match = re.search(r"is behind\s+([^|]+)", cleaned, flags=re.IGNORECASE)
+        if waf_match:
+            return f"Possible WAF detected: {waf_match.group(1).strip()}"
+        if "checking http" in lowered or "sniffing web application firewalls" in lowered:
+            return "No clear WAF signature identified by wafw00f"
+
+    if "theharvester" in label.lower():
+        if "timed out" in lowered:
+            return "Timed out while collecting passive intel"
+        if "found" in lowered and ("hosts" in lowered or "emails" in lowered):
+            # Keep short success summary when available.
+            snippets = []
+            for part in cleaned.split(" | "):
+                part_lower = part.lower()
+                if "found" in part_lower and ("hosts" in part_lower or "emails" in part_lower):
+                    snippets.append(part)
+            if snippets:
+                return "; ".join(snippets[:2])
+        return _preview_text(cleaned)
+
+    return _preview_text(cleaned)
+
+
 def _tool_recon_line(label: str, tool_data: dict | None) -> str:
     if not isinstance(tool_data, dict):
         return f"{label}: no result"
 
     if not tool_data.get("available", False):
-        return f"{label}: unavailable ({_preview_text(tool_data.get('stderr'))})"
+        return f"{label}: unavailable ({_summarize_tool_output(label, tool_data.get('stderr'))})"
 
     if tool_data.get("success", False):
         output = tool_data.get("stdout") or tool_data.get("stderr")
-        return f"{label}: {_preview_text(output)}"
+        return f"{label}: {_summarize_tool_output(label, output)}"
 
-    return f"{label}: failed ({_preview_text(tool_data.get('stderr'))})"
+    return f"{label}: failed ({_summarize_tool_output(label, tool_data.get('stderr'))})"
 
 
 def _docx_recon_summary(report: dict) -> list[str]:
@@ -163,7 +216,7 @@ def _docx_recon_summary(report: dict) -> list[str]:
             f"issuer={_preview_text(tls.get('certificate_issuer'))}"
         )
     else:
-        tls_line = f"TLS: not available on scanned endpoint ({_preview_text(tls.get('error'))})"
+        tls_line = f"TLS: unavailable on port 443 for this endpoint ({_preview_text(tls.get('error'))})"
 
     lines = [
         f"Host: {recon_data.get('host', 'unknown')}",
@@ -274,9 +327,13 @@ def _finding_code_edit_suggestions(report: dict, code_context: dict) -> list[dic
             continue
 
         name = str(finding.get("name", "")).lower()
+        title = str(finding.get("title", "")).lower()
+        template_id = str(finding.get("template_id", "")).lower()
+        description = str(finding.get("description", "")).lower()
+        haystack = " ".join([name, title, template_id, description])
         recommendation = str(finding.get("fix_recommendation", "")).strip()
 
-        if "security header" in name or "header" in name:
+        if "security header" in haystack or "header" in haystack:
             suggestions.append(
                 {
                     "title": "Add baseline security headers in Flask responses",
@@ -292,7 +349,7 @@ def _finding_code_edit_suggestions(report: dict, code_context: dict) -> list[dic
                     ],
                 }
             )
-        elif "development server" in name or "debug" in name:
+        elif "development server" in haystack or "debug" in haystack:
             suggestions.append(
                 {
                     "title": "Disable debug mode and run with production server",
@@ -306,6 +363,89 @@ def _finding_code_edit_suggestions(report: dict, code_context: dict) -> list[dic
                     ],
                 }
             )
+        elif "xss" in haystack or "cross-site scripting" in haystack or "reflect" in haystack:
+            suggestions.append(
+                {
+                    "title": "Escape reflected input before HTML rendering",
+                    "file": f"{code_path}/app.py",
+                    "why": recommendation or "Unsanitized reflected input can execute attacker-controlled script in browsers.",
+                    "snippet": [
+                        "from markupsafe import escape",
+                        "",
+                        "@app.get('/reflect')",
+                        "def reflect():",
+                        "    value = request.args.get('q', '')",
+                        "    safe_value = escape(value)",
+                        "    return f'<h1>Search</h1><div>{safe_value}</div>', 200",
+                    ],
+                }
+            )
+        elif "sql" in haystack or "sqli" in haystack or "injection" in haystack:
+            suggestions.append(
+                {
+                    "title": "Use parameterized SQL queries",
+                    "file": f"{code_path}/app.py",
+                    "why": recommendation or "String-formatted SQL allows injection; parameterized placeholders block payload execution.",
+                    "snippet": [
+                        "query = 'SELECT name, role FROM users WHERE name = ?'",
+                        "rows = cur.execute(query, (username,)).fetchall()",
+                    ],
+                }
+            )
+
+    if suggestions:
+        return suggestions
+
+    # Fallback for mapped local labs so reports still provide actionable code guidance.
+    if code_path.endswith("simple_flask"):
+        return [
+            {
+                "title": "Add baseline security headers in Flask responses",
+                "file": f"{code_path}/app.py",
+                "why": "Even low-risk local apps should set baseline browser protections to avoid inherited weak defaults.",
+                "snippet": [
+                    "@app.after_request",
+                    "def add_security_headers(resp):",
+                    "    resp.headers.setdefault('X-Frame-Options', 'DENY')",
+                    "    resp.headers.setdefault('X-Content-Type-Options', 'nosniff')",
+                    "    resp.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')",
+                    "    return resp",
+                ],
+            }
+        ]
+
+    if code_path.endswith("vuln_flask"):
+        return [
+            {
+                "title": "Escape reflected input before HTML rendering",
+                "file": f"{code_path}/app.py",
+                "why": "The /reflect endpoint returns raw query-string content in HTML response.",
+                "snippet": [
+                    "from markupsafe import escape",
+                    "",
+                    "safe_value = escape(value)",
+                    "return f'<h1>Search</h1><div>{safe_value}</div>', 200",
+                ],
+            },
+            {
+                "title": "Use parameterized SQL queries in /user",
+                "file": f"{code_path}/app.py",
+                "why": "The current query concatenates user input directly into SQL.",
+                "snippet": [
+                    "query = 'SELECT name, role FROM users WHERE name = ?'",
+                    "rows = cur.execute(query, (username,)).fetchall()",
+                ],
+            },
+            {
+                "title": "Disable debug mode for non-development runs",
+                "file": f"{code_path}/app.py",
+                "why": "Debug mode exposes interactive traceback and internal details.",
+                "snippet": [
+                    "if __name__ == '__main__':",
+                    "    app.run(host='0.0.0.0', port=5001, debug=False)",
+                ],
+            },
+        ]
 
     return suggestions
 
@@ -375,11 +515,18 @@ def _build_assessment_docx(report: dict) -> bytes:
                 body_parts.append(_docx_code_line(str(code_line)))
             body_parts.append(_docx_spacer())
     else:
-        body_parts.append(
-            _docx_paragraph(
-                "No direct code patch is included because this target is not confirmed as a local/docker codebase with accessible source in this workspace."
+        if code_context.get("allowed"):
+            body_parts.append(
+                _docx_paragraph(
+                    "No matched finding-specific code snippet was generated for this run. Re-run the assessment after new findings are detected."
+                )
             )
-        )
+        else:
+            body_parts.append(
+                _docx_paragraph(
+                    "No direct code patch is included because this target is not confirmed as a local/docker codebase with accessible source in this workspace."
+                )
+            )
 
     body_parts.append(_docx_heading("Recommended Next Actions", 2))
     body_parts.append(_docx_paragraph("1. Apply the fixes listed above and retest the target."))
