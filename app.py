@@ -2,12 +2,14 @@ import os
 import re
 import uuid
 import json
+import ipaddress
 from io import BytesIO
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock, Thread
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.sax.saxutils import escape as xml_escape
+from urllib.parse import urlparse
 
 from flask import Flask, jsonify, render_template, request, send_file
 
@@ -83,7 +85,7 @@ def _docx_paragraph(text: str, *, bold: bool = False, size: int | None = None) -
     size_xml = f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>' if size else ""
     bold_xml = "<w:b/>" if bold else ""
     return (
-        "<w:p><w:r><w:rPr>"
+        "<w:p><w:pPr><w:spacing w:line=\"300\" w:lineRule=\"auto\" w:after=\"120\"/></w:pPr><w:r><w:rPr>"
         f"{bold_xml}"
         f"{size_xml}"
         "<w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Calibri\" w:cs=\"Calibri\"/>"
@@ -105,11 +107,15 @@ def _docx_heading(text: str, level: int = 1) -> str:
 
 def _docx_code_line(text: str) -> str:
     return (
-        "<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:eastAsia=\"Consolas\" w:cs=\"Consolas\"/>"
+        "<w:p><w:pPr><w:spacing w:line=\"280\" w:lineRule=\"auto\" w:after=\"40\"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:eastAsia=\"Consolas\" w:cs=\"Consolas\"/>"
         "<w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">"
         f"{_xml_text_safe(text)}"
         "</w:t></w:r></w:p>"
     )
+
+
+def _docx_spacer() -> str:
+    return "<w:p><w:pPr><w:spacing w:after=\"180\"/></w:pPr></w:p>"
 
 
 def _preview_text(text: object, limit: int = 220) -> str:
@@ -172,17 +178,153 @@ def _docx_recon_summary(report: dict) -> list[str]:
     return lines
 
 
+def _is_local_or_private_host(host: str) -> bool:
+    candidate = (host or "").strip().lower()
+    if candidate in {"localhost", "0.0.0.0", "::1"}:
+        return True
+
+    try:
+        ip = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+
+    return bool(ip.is_loopback or ip.is_private)
+
+
+def _code_access_context(report: dict) -> dict:
+    target = str(report.get("target", ""))
+    parsed = urlparse(target if "://" in target else f"http://{target}")
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+
+    mappings = {
+        ("localhost", 5000): "test_targets/simple_flask",
+        ("127.0.0.1", 5000): "test_targets/simple_flask",
+        ("simple-flask", 5000): "test_targets/simple_flask",
+        ("localhost", 5001): "test_targets/vuln_flask",
+        ("127.0.0.1", 5001): "test_targets/vuln_flask",
+        ("vuln-flask", 5001): "test_targets/vuln_flask",
+    }
+
+    mapped_path = mappings.get((host, int(port))) if port is not None else None
+    if mapped_path and (Path(mapped_path).exists()):
+        return {
+            "allowed": True,
+            "path": mapped_path,
+            "reason": "Target is local/docker and source code is available in this workspace.",
+        }
+
+    if _is_local_or_private_host(host):
+        return {
+            "allowed": False,
+            "path": None,
+            "reason": "Target appears local/private, but the app source path is not mapped in this workspace.",
+        }
+
+    return {
+        "allowed": False,
+        "path": None,
+        "reason": "Target is external and code access is not available. Only configuration-level guidance can be provided.",
+    }
+
+
+def _version_change_recommendations(report: dict) -> list[str]:
+    open_ports = report.get("parsed", {}).get("network", {}).get("open_ports", [])
+    if not isinstance(open_ports, list):
+        return []
+
+    recommendations: list[str] = []
+    for item in open_ports:
+        if not isinstance(item, dict):
+            continue
+
+        product = str(item.get("product") or "unknown")
+        version = str(item.get("version") or "unknown")
+        port = item.get("port")
+
+        if "Apache httpd" in product and version not in {"unknown", ""}:
+            recommendations.append(
+                f"Port {port}: {product} {version}. Consider upgrading to a currently supported Apache 2.4.x release and re-running Nuclei for known-CVE templates."
+            )
+        elif "OpenSSH" in product and version not in {"unknown", ""}:
+            recommendations.append(
+                f"Port {port}: {product} {version}. Align with your distro security channel and apply latest OpenSSH patches to reduce exposure to protocol and auth weaknesses."
+            )
+        elif "Werkzeug" in product:
+            recommendations.append(
+                f"Port {port}: {product}. Ensure this is not an exposed development stack in production; deploy through a production WSGI server and reverse proxy."
+            )
+
+    return recommendations
+
+
+def _finding_code_edit_suggestions(report: dict, code_context: dict) -> list[dict]:
+    if not code_context.get("allowed"):
+        return []
+
+    findings = report.get("ai_output", {}).get("ai_output", {}).get("findings", [])
+    if not isinstance(findings, list):
+        return []
+
+    code_path = str(code_context.get("path"))
+    suggestions: list[dict] = []
+
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+
+        name = str(finding.get("name", "")).lower()
+        recommendation = str(finding.get("fix_recommendation", "")).strip()
+
+        if "security header" in name or "header" in name:
+            suggestions.append(
+                {
+                    "title": "Add baseline security headers in Flask responses",
+                    "file": f"{code_path}/app.py",
+                    "why": recommendation or "Missing headers increase risk of clickjacking, MIME sniffing, and weaker browser-side protections.",
+                    "snippet": [
+                        "@app.after_request",
+                        "def add_security_headers(resp):",
+                        "    resp.headers.setdefault('X-Frame-Options', 'DENY')",
+                        "    resp.headers.setdefault('X-Content-Type-Options', 'nosniff')",
+                        "    resp.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')",
+                        "    return resp",
+                    ],
+                }
+            )
+        elif "development server" in name or "debug" in name:
+            suggestions.append(
+                {
+                    "title": "Disable debug mode and run with production server",
+                    "file": f"{code_path}/app.py",
+                    "why": recommendation or "Debug mode and development server exposure increases attack surface and information leakage.",
+                    "snippet": [
+                        "if __name__ == '__main__':",
+                        "    app.run(host='0.0.0.0', port=5000, debug=False)",
+                        "# Production example:",
+                        "# gunicorn -w 2 -b 0.0.0.0:5000 app:app",
+                    ],
+                }
+            )
+
+    return suggestions
+
+
 def _build_assessment_docx(report: dict) -> bytes:
     summary = report.get("summary", {}) or {}
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
     findings_summary = _docx_findings_summary(report)
     recon_summary = _docx_recon_summary(report)
+    code_context = _code_access_context(report)
+    version_changes = _version_change_recommendations(report)
+    code_edits = _finding_code_edit_suggestions(report, code_context)
 
     body_parts = [
         _docx_heading("Fortexa Findings Report", 1),
         _docx_paragraph(
-            "This report summarizes what is wrong, why it matters, how to fix it, and how to verify each fix."
+            "This report summarizes what is wrong, why it matters, how to fix it, how to verify fixes, and where concrete code/version changes are recommended."
         ),
+        _docx_spacer(),
         _docx_heading("Overview", 2),
         _docx_paragraph(f"Target: {report.get('target', 'unknown')}"),
         _docx_paragraph(f"Run ID: {report.get('run_id', 'unknown')}"),
@@ -193,7 +335,10 @@ def _build_assessment_docx(report: dict) -> bytes:
         _docx_paragraph(f"Active Risks: {summary.get('active_risks', 0)}"),
         _docx_paragraph(f"Mitigations Applied: {summary.get('mitigations_applied', 0)}"),
         _docx_paragraph(f"Simulation Scenarios: {summary.get('simulation_scenarios', 0)}"),
+        _docx_spacer(),
         _docx_heading("Recon Summary", 2),
+        _docx_paragraph("Observed external signals from DNS, tech fingerprinting, WAF checks, passive intel, and TLS inspection."),
+        _docx_spacer(),
         _docx_heading("What Is Wrong And How To Fix It", 2),
     ]
 
@@ -206,8 +351,35 @@ def _build_assessment_docx(report: dict) -> bytes:
             body_parts.append(_docx_paragraph(findings_summary[index + 1]))
             body_parts.append(_docx_paragraph(findings_summary[index + 2]))
             body_parts.append(_docx_paragraph(findings_summary[index + 3]))
+            body_parts.append(_docx_spacer())
     else:
         body_parts.append(_docx_paragraph("No actionable findings were available in the report data."))
+
+    body_parts.append(_docx_heading("Version Change Recommendations", 2))
+    if version_changes:
+        for line in version_changes:
+            body_parts.append(_docx_paragraph(f"- {line}"))
+    else:
+        body_parts.append(_docx_paragraph("No version-specific recommendation could be inferred from discovered services."))
+
+    body_parts.append(_docx_spacer())
+    body_parts.append(_docx_heading("Code Change Suggestions", 2))
+    body_parts.append(_docx_paragraph(f"Eligibility: {code_context.get('reason')}"))
+    if code_edits:
+        for idx, item in enumerate(code_edits, start=1):
+            body_parts.append(_docx_paragraph(f"Code Suggestion {idx}: {item.get('title')}", bold=True))
+            body_parts.append(_docx_paragraph(f"File: {item.get('file')}"))
+            body_parts.append(_docx_paragraph(f"Why: {item.get('why')}"))
+            body_parts.append(_docx_paragraph("Suggested patch snippet:"))
+            for code_line in item.get("snippet", []):
+                body_parts.append(_docx_code_line(str(code_line)))
+            body_parts.append(_docx_spacer())
+    else:
+        body_parts.append(
+            _docx_paragraph(
+                "No direct code patch is included because this target is not confirmed as a local/docker codebase with accessible source in this workspace."
+            )
+        )
 
     body_parts.append(_docx_heading("Recommended Next Actions", 2))
     body_parts.append(_docx_paragraph("1. Apply the fixes listed above and retest the target."))

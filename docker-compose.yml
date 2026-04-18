@@ -7,6 +7,14 @@ services:
       - "5000:5000"
     restart: unless-stopped
 
+  vuln-flask:
+    build:
+      context: ./test_targets/vuln_flask
+    container_name: vuln-flask-lab
+    ports:
+      - "5001:5001"
+    restart: unless-stopped
+
   juice-shop:
     image: bkimminich/juice-shop:latest
     container_name: juice-shop-lab
